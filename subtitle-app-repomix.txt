@@ -1,0 +1,2502 @@
+This file is a merged representation of a subset of the codebase, containing files not matching ignore patterns, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of a subset of the repository's contents that is considered the most important context.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching these patterns are excluded: uploads/**, frontend/dist/**, frontend/node_modules/**, **/__pycache__/**, **/*.pyc, **/*.srt, **/*.mp4, **/*.md
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+backend/app.py
+backend/pipeline.py
+backend/Requirements.txt
+frontend/.gitignore
+frontend/eslint.config.js
+frontend/index.html
+frontend/package.json
+frontend/public/favicon.svg
+frontend/public/icons.svg
+frontend/src/App.css
+frontend/src/App.jsx
+frontend/src/assets/hero.png
+frontend/src/assets/react.svg
+frontend/src/assets/vite.svg
+frontend/src/index.css
+frontend/src/main.jsx
+frontend/vite.config.js
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="backend/app.py">
+# -*- coding: utf-8 -*-
+"""
+Subtitle App — Flask Backend
+Run: python app.py
+"""
+
+import json
+import queue
+import shutil
+import re
+import threading
+import uuid
+from pathlib import Path
+
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory, stream_with_context
+from flask_cors import CORS
+from werkzeug.utils import secure_filename
+
+import pipeline
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  INIT
+# ══════════════════════════════════════════════════════════════════════════════
+
+BASE_DIR = Path(__file__).parent.parent
+UPLOAD_DIR = BASE_DIR / "uploads"
+FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+app = Flask(__name__,
+            static_folder=str(
+                FRONTEND_DIST) if FRONTEND_DIST.exists() else None,
+            static_url_path='')
+CORS(app)
+
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+
+# in-memory job store  {job_id: job_dict}
+jobs: dict = {}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  JOB HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def new_job(video_filename: str, source_lang: str, target_lang: str) -> dict:
+    return {
+        "status":      "pending",   # pending | processing | done | burning | burn_done | error
+        "step":        "",
+        "percent":     0,
+        "message":     "",
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "files":       {"video": video_filename},
+        "error":       None,
+        "sse_queue":   queue.Queue(),  # for SSE stream (transcribe+translate+notes)
+    }
+
+
+def push(job_id: str, step: str, percent: int, message: str,
+         done: bool = False, error: str = None):
+    """Update job state AND enqueue SSE event."""
+    j = jobs[job_id]
+    j["step"] = step
+    j["percent"] = percent
+    j["message"] = message
+    if error:
+        j["status"] = "error"
+        j["error"] = error
+    elif done:
+        j["status"] = "done"
+    else:
+        j["status"] = "processing"
+
+    event = {
+        "step":    step,
+        "percent": percent,
+        "message": message,
+        "done":    done,
+        "error":   error,
+    }
+    j["sse_queue"].put(event)
+
+
+def update(job_id: str, **kwargs):
+    """Update job state dict directly (used for burn, no SSE needed)."""
+    jobs[job_id].update(kwargs)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  PIPELINE THREAD
+# ══════════════════════════════════════════════════════════════════════════════
+
+def run_pipeline(job_id: str):
+    j = jobs[job_id]
+    job_dir = UPLOAD_DIR / job_id
+    src = j["source_lang"]
+    tgt = j["target_lang"]
+    is_zh = (src == "zh")
+
+    video_path = str(job_dir / j["files"]["video"])
+    stem = Path(j["files"]["video"]).stem
+    src_srt_path = str(job_dir / f"{stem}_{src}.srt")
+    trans_srt_path = str(job_dir / f"{stem}_{tgt}.srt")
+    notes_path = str(job_dir / f"{stem}_notes.md")
+
+    try:
+        # ── Step 1: Transcribe ──────────────────────────────────────────────
+        # 中文多一個修正步驟，百分比分配不同
+        pct_t_end = 35 if is_zh else 40
+
+        def cb_transcribe(step, pct, msg):
+            push(job_id, "transcribing", int(pct * pct_t_end / 100), msg)
+
+        push(job_id, "transcribing", 0, "開始轉錄...")
+        segments = pipeline.transcribe_video(video_path, src, cb_transcribe)
+        count = pipeline.save_src_srt(segments, src_srt_path, src)
+        j["files"]["src_srt"] = f"{stem}_{src}.srt"
+        push(job_id, "transcribing", pct_t_end, f"轉錄完成，共 {count} 段")
+
+        # ── Step 2: AI 修正（僅中文）───────────────────────────────────────
+        if is_zh:
+            def cb_correct(step, pct, msg):
+                push(job_id, "correcting", 35 + int(pct * 0.20), msg)
+
+            push(job_id, "correcting", 35, "AI 修正語音辨識錯字...")
+            pipeline.correct_zh_srt(src_srt_path, src_srt_path, cb_correct)
+            push(job_id, "correcting", 55, "修正完成")
+
+        # ── Step 3: Translate ───────────────────────────────────────────────
+        pct_tr_start = 55 if is_zh else 40
+
+        def cb_translate(step, pct, msg):
+            push(job_id, "translating", pct_tr_start + int(pct * 0.25), msg)
+
+        push(job_id, "translating", pct_tr_start, "開始翻譯...")
+        pipeline.translate_srt(
+            src_srt_path, trans_srt_path, src, tgt, cb_translate)
+        j["files"]["translated_srt"] = f"{stem}_{tgt}.srt"
+        push(job_id, "translating", 80, "翻譯完成")
+
+        # ── Step 4: Notes ───────────────────────────────────────────────────
+        def cb_notes(step, pct, msg):
+            push(job_id, "notes", 80 + int(pct * 0.20), msg)
+
+        push(job_id, "notes", 80, "生成筆記...")
+        pipeline.generate_notes(src_srt_path, notes_path, src, cb_notes)
+        j["files"]["notes"] = f"{stem}_notes.md"
+        push(job_id, "notes", 100, "全部完成！", done=True)
+
+    except Exception as e:
+        push(job_id, "error", 0, str(e), done=True, error=str(e))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  BURN THREAD (no SSE — frontend polls /api/status)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def run_burn(job_id: str, srt_type: str):
+    j = jobs[job_id]
+    job_dir = UPLOAD_DIR / job_id
+    stem = Path(j["files"]["video"]).stem
+
+    key = "src_srt" if srt_type == "src" else "translated_srt"
+    srt_file = j["files"].get(key)
+    out_name = f"{stem}_final.mp4"
+
+    update(job_id, status="burning", step="burning", percent=0,
+           message="燒錄字幕中，請稍候...")
+    try:
+        pipeline.burn_subtitles(
+            str(job_dir / j["files"]["video"]),
+            str(job_dir / srt_file),
+            str(job_dir / out_name),
+        )
+        j["files"]["final_video"] = out_name
+        update(job_id, status="burn_done", step="burn_done", percent=100,
+               message="燒錄完成！")
+    except Exception as e:
+        update(job_id, status="error", step="burn", percent=0,
+               message=str(e), error=str(e))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ENDPOINTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/upload", methods=["POST"])
+def upload():
+    if "video" not in request.files:
+        return jsonify({"error": "缺少 video 欄位"}), 400
+
+    file = request.files["video"]
+    if not file.filename:
+        return jsonify({"error": "檔名為空"}), 400
+
+    ext = Path(file.filename).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return jsonify({"error": f"不支援的格式：{ext}"}), 400
+
+    job_id = str(uuid.uuid4())
+    job_dir = UPLOAD_DIR / job_id
+    job_dir.mkdir(parents=True)
+
+    # Remove unsafe chars but keep extension
+    safe_name = secure_filename(file.filename)
+    # secure_filename strips non-ASCII; fallback if empty
+    if not safe_name or safe_name == ext:
+        safe_name = f"video{ext}"
+    file.save(str(job_dir / safe_name))
+
+    source_lang = request.form.get("source_lang", "en")
+    target_lang = request.form.get("target_lang", "zh-tw")
+
+    jobs[job_id] = new_job(safe_name, source_lang, target_lang)
+    return jsonify({"job_id": job_id, "filename": safe_name})
+
+
+@app.route("/api/process/<job_id>", methods=["POST"])
+def process(job_id):
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    body = request.json or {}
+    jobs[job_id]["source_lang"] = body.get(
+        "source_lang", jobs[job_id]["source_lang"])
+    jobs[job_id]["target_lang"] = body.get(
+        "target_lang", jobs[job_id]["target_lang"])
+
+    t = threading.Thread(target=run_pipeline, args=(job_id,), daemon=True)
+    t.start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/progress/<job_id>")
+def progress(job_id):
+    """SSE stream for transcription + translation + notes steps."""
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    @stream_with_context
+    def generate():
+        q = jobs[job_id]["sse_queue"]
+        while True:
+            try:
+                event = q.get(timeout=30)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if event.get("done"):
+                    break
+            except queue.Empty:
+                # heartbeat — keeps connection alive
+                yield "data: {\"heartbeat\": true}\n\n"
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control":     "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.route("/api/status/<job_id>")
+def status(job_id):
+    """Job status snapshot — used for polling during burn."""
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    j = jobs[job_id]
+    return jsonify({
+        "status":  j["status"],
+        "step":    j["step"],
+        "percent": j["percent"],
+        "message": j["message"],
+        "error":   j.get("error"),
+        "files":   {k: v for k, v in j["files"].items() if k != "sse_queue"},
+    })
+
+
+@app.route("/api/subtitle/<job_id>/<srt_type>")
+def get_subtitle(job_id, srt_type):
+    """Return SRT text. srt_type: 'src' | 'translated'"""
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    key = "src_srt" if srt_type == "src" else "translated_srt"
+    fname = jobs[job_id]["files"].get(key)
+    if not fname:
+        return jsonify({"error": "字幕尚未生成"}), 404
+
+    path = UPLOAD_DIR / job_id / fname
+    return path.read_text(encoding="utf-8"), 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+@app.route("/api/subtitle/<job_id>/<srt_type>", methods=["PUT"])
+def update_subtitle(job_id, srt_type):
+    """Save edited SRT text."""
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    key = "src_srt" if srt_type == "src" else "translated_srt"
+    fname = jobs[job_id]["files"].get(key)
+    if not fname:
+        return jsonify({"error": "字幕尚未生成"}), 404
+
+    path = UPLOAD_DIR / job_id / fname
+    path.write_text(request.get_data(as_text=True), encoding="utf-8")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/burn/<job_id>", methods=["POST"])
+def burn(job_id):
+    """Trigger ffmpeg subtitle burn. srt_type: 'src' | 'translated'"""
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    body = request.json or {}
+    srt_type = body.get("srt_type", "translated")
+
+    key = "src_srt" if srt_type == "src" else "translated_srt"
+    if not jobs[job_id]["files"].get(key):
+        return jsonify({"error": "字幕尚未生成"}), 400
+
+    t = threading.Thread(target=run_burn, args=(job_id, srt_type), daemon=True)
+    t.start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/download/<job_id>/<file_type>")
+def download(job_id, file_type):
+    """Download file. file_type: 'src_srt' | 'translated_srt' | 'notes' | 'final_video'"""
+    if job_id not in jobs:
+        return jsonify({"error": "找不到 job"}), 404
+
+    fname = jobs[job_id]["files"].get(file_type)
+    if not fname:
+        return jsonify({"error": "檔案尚未生成"}), 404
+
+    path = UPLOAD_DIR / job_id / fname
+    if not path.exists():
+        return jsonify({"error": "檔案不存在"}), 404
+
+    return send_file(str(path), as_attachment=True, download_name=fname)
+
+
+@app.route("/api/upload-merge", methods=["POST"])
+def upload_merge():
+    """上傳影片 + SRT，驗證相容性，通過後建立 job 準備燒錄。"""
+    if "video" not in request.files or "srt" not in request.files:
+        return jsonify({"error": "需要 video 和 srt 兩個檔案"}), 400
+
+    video_file = request.files["video"]
+    srt_file = request.files["srt"]
+
+    video_ext = Path(video_file.filename).suffix.lower()
+    srt_ext = Path(srt_file.filename).suffix.lower()
+
+    if video_ext not in ALLOWED_EXTENSIONS:
+        return jsonify({"error": f"不支援的影片格式：{video_ext}"}), 400
+    if srt_ext != ".srt":
+        return jsonify({"error": "字幕檔必須是 .srt 格式"}), 400
+
+    job_id = str(uuid.uuid4())
+    job_dir = UPLOAD_DIR / job_id
+    job_dir.mkdir(parents=True)
+
+    safe_video = secure_filename(video_file.filename) or f"video{video_ext}"
+    safe_srt = secure_filename(srt_file.filename) or "subtitle.srt"
+    if not safe_srt.lower().endswith(".srt"):
+        safe_srt += ".srt"
+
+    video_file.save(str(job_dir / safe_video))
+    srt_file.save(str(job_dir / safe_srt))
+
+    valid, err_msg, details = pipeline.validate_srt_for_video(
+        str(job_dir / safe_video),
+        str(job_dir / safe_srt),
+    )
+
+    if not valid:
+        shutil.rmtree(str(job_dir))   # 驗證失敗時清理暫存檔
+        return jsonify({"error": err_msg, "details": details}), 422
+
+    jobs[job_id] = {
+        "status":      "merge_ready",
+        "step":        "merge_ready",
+        "percent":     100,
+        "message":     "驗證通過",
+        "source_lang": "external",
+        "target_lang": "external",
+        "files": {
+            "video":          safe_video,
+            "src_srt":        safe_srt,
+            "translated_srt": safe_srt,
+        },
+        "error":     None,
+        "sse_queue": queue.Queue(),
+    }
+
+    return jsonify({
+        "job_id":        job_id,
+        "video_filename": safe_video,
+        "srt_filename":   safe_srt,
+        **details,
+    })
+
+
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve_spa(path):
+    if not FRONTEND_DIST.exists():
+        return 'Frontend not built. Run: cd frontend && npm run build', 503
+    target = FRONTEND_DIST / path
+    if path and target.exists():
+        return send_from_directory(str(FRONTEND_DIST), path)
+    return send_from_directory(str(FRONTEND_DIST), 'index.html')
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ENTRY POINT
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+if __name__ == "__main__":
+    print("Backend running on http://0.0.0.0:3003")
+    app.run(debug=True, threaded=True, host='0.0.0.0', port=3003)
+</file>
+
+<file path="backend/pipeline.py">
+# -*- coding: utf-8 -*-
+"""
+Subtitle Pipeline — importable module for Flask backend.
+Functions: transcribe_video, save_src_srt, correct_zh_srt,
+           translate_srt, generate_notes, burn_subtitles,
+           validate_srt_for_video
+"""
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import requests
+
+try:
+    import opencc
+    _converter = opencc.OpenCC('s2twp')
+
+    def to_traditional(text):
+        return _converter.convert(text)
+except ImportError:
+    def to_traditional(text):
+        return text
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  GENERAL CORRECTIONS (English ASR common misrecognitions)
+# ══════════════════════════════════════════════════════════════════════════════
+
+VIDEO_CORRECTIONS = {
+    "Quad Code":     "Claude Code",
+    "Cloud Code":    "Claude Code",
+    "QuadCode":      "Claude Code",
+    "Quadcode":      "Claude Code",
+    "quad code":     "Claude Code",
+    "quadcode":      "Claude Code",
+    "cloud code":    "Claude Code",
+    "QUAD code":     "Claude Code",
+    "VOD code":      "Claude Code",
+    "claw dash p":   "claude -p",
+    "Quad.md":       "CLAUDE.md",
+    "quad.md":       "CLAUDE.md",
+    "Quad MD":       "CLAUDE.md",
+    "QuadMD":        "CLAUDE.md",
+    "quadMD":        "CLAUDE.md",
+    "quadmd":        "CLAUDE.md",
+    "CloudMD":       "CLAUDE.md",
+    "cloudMD":       "CLAUDE.md",
+    ".cloud":        ".claude",
+    "Quad's":        "Claude's",
+    "quad's":        "Claude's",
+    "Quad.":         "Claude.",
+    "Quad,":         "Claude,",
+    "Quad!":         "Claude!",
+    "Quad?":         "Claude?",
+    "Quad ":         "Claude ",
+    "quad ":         "Claude ",
+    "Cloud.":        "Claude.",
+    "Cloud,":        "Claude,",
+    "Cloud ":        "Claude ",
+    "batch tools":   "bash tools",
+    "batch commands": "bash commands",
+    "safe sessions": "SSH sessions",
+    "this fight":    "this slide",
+}
+
+ZH_CORRECTIONS = {
+    "Skanda":  "SCADA",
+    "斯坎达":  "SCADA",
+    "斯坎達":  "SCADA",
+    "斯堪达":  "SCADA",
+    "斯堪達":  "SCADA",
+}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  CONFIG
+# ══════════════════════════════════════════════════════════════════════════════
+
+OLLAMA_MODEL = "qwen3:14b"
+OLLAMA_URL = "http://localhost:11434/api/generate"
+BATCH_SIZE = 10
+
+MAX_CHARS_ZH = 20
+MAX_CHARS_EN = 80
+MAX_DURATION = 6.0
+
+LANG_DISPLAY = {
+    "en":    "English",
+    "zh":    "Traditional Chinese (繁體中文)",
+    "zh-tw": "Traditional Chinese (繁體中文)",
+    "zh-cn": "Simplified Chinese (简体中文)",
+    "ja":    "Japanese",
+}
+
+FILLER_RE = re.compile(
+    r'^[\s\.\,\!\?]*(yeah|uh|um|okay|ok|right|so|and|but|the|'
+    r'mmm|hmm|ah|oh|er|well)[\s\.\,\!\?]*$',
+    re.IGNORECASE
+)
+
+SIMPLIFIED_RE = re.compile(
+    r'[们这说来时为国长东产动实发对还从应义权优质则练总结种样'
+    r'单设联读写认观纸级贵类习务汉语请问题运门没车还问头爱]'
+)
+
+SRT_TIMESTAMP_RE = re.compile(
+    r'(\d{1,2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2},\d{3})'
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def format_time(s):
+    h, rem = divmod(int(s), 3600)
+    m, sec = divmod(rem, 60)
+    ms = int((s - int(s)) * 1000)
+    return f"{h:02}:{m:02}:{sec:02},{ms:03}"
+
+
+def srt_ts_to_sec(ts: str) -> float:
+    """Convert SRT timestamp '00:01:23,456' to seconds."""
+    h, m, rest = ts.strip().split(":")
+    s, ms = rest.split(",")
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000
+
+
+def apply_corrections(text):
+    for wrong, right in VIDEO_CORRECTIONS.items():
+        text = text.replace(wrong, right)
+    return text
+
+
+def apply_zh_corrections(text):
+    for wrong, right in ZH_CORRECTIONS.items():
+        text = text.replace(wrong, right)
+    return text
+
+
+def is_hallucination(text, duration, source_lang="en"):
+    t = text.strip()
+    if FILLER_RE.match(t):
+        return True
+    if source_lang == "en":
+        if len(t.split()) <= 2 and duration < 0.25:
+            return True
+    else:
+        if len(t) <= 2 and duration < 0.25:
+            return True
+    return False
+
+
+def clean_llm_output(text):
+    text = re.sub(r'</?think>', '', text)
+    text = re.sub(r'/think', '', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    return text.strip()
+
+
+def is_mostly_simplified(text):
+    matches = SIMPLIFIED_RE.findall(text)
+    chinese_chars = re.findall(r'[\u4e00-\u9fff]', text)
+    if not chinese_chars:
+        return False
+    return len(matches) / len(chinese_chars) > 0.08
+
+
+def _noop(*args, **kwargs):
+    pass
+
+
+def split_long_segment(seg, source_lang="en"):
+    text = seg.get("text", "").strip()
+    start = seg.get("start", 0)
+    end = seg.get("end",   0)
+    duration = end - start
+    words = seg.get("words", [])
+    max_c = MAX_CHARS_ZH if source_lang == "zh" else MAX_CHARS_EN
+
+    if len(text) <= max_c and duration <= MAX_DURATION:
+        return [seg]
+
+    if words:
+        results, cur_words, cur_text = [], [], ""
+        sep = "" if source_lang == "zh" else " "
+
+        for w in words:
+            w_text = w.get("word", "").strip()
+            if not w_text:
+                continue
+            candidate = (cur_text + sep + w_text).strip()
+
+            if cur_words and len(candidate) > max_c:
+                results.append({
+                    "start": cur_words[0].get("start", start),
+                    "end":   cur_words[-1].get("end",   end),
+                    "text":  cur_text,
+                })
+                cur_words, cur_text = [w], w_text
+            else:
+                cur_words.append(w)
+                cur_text = candidate
+
+        if cur_words:
+            results.append({
+                "start": cur_words[0].get("start", start),
+                "end":   cur_words[-1].get("end",   end),
+                "text":  cur_text,
+            })
+        return results or [seg]
+
+    if not text:
+        return [seg]
+
+    results, total = [], len(text)
+    for i in range(0, total, max_c):
+        chunk = text[i:i + max_c]
+        t0 = start + (i / total) * duration
+        t1 = start + (min(i + max_c, total) / total) * duration
+        results.append({"start": t0, "end": t1, "text": chunk})
+    return results or [seg]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  VALIDATE SRT ↔ VIDEO COMPATIBILITY
+# ══════════════════════════════════════════════════════════════════════════════
+
+def validate_srt_for_video(video_path: str, srt_path: str):
+    """
+    驗證 SRT 字幕與影片是否相容。
+    Returns (is_valid: bool, error_message: str|None, details: dict)
+
+    details 包含:
+      video_duration  — 影片時長（秒）
+      srt_end         — SRT 最後結束時間（秒）
+      segment_count   — SRT 段落數
+    """
+    # ── 1. 讀取並解析 SRT ──────────────────────────────────────────────────
+    try:
+        with open(srt_path, encoding="utf-8", errors="replace") as f:
+            srt_content = f.read()
+    except Exception as e:
+        return False, f"無法讀取字幕檔：{e}", {}
+
+    timestamps = SRT_TIMESTAMP_RE.findall(srt_content)
+    if not timestamps:
+        return False, "字幕檔格式無效：找不到任何時間戳，請確認是否為標準 SRT 格式。", {}
+
+    segment_count = len(timestamps)
+    srt_end_sec = srt_ts_to_sec(timestamps[-1][1])
+
+    # ── 2. ffprobe 取影片時長 ──────────────────────────────────────────────
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet",
+                "-print_format", "json",
+                "-show_format", "-show_streams",
+                str(video_path),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        data = json.loads(probe.stdout)
+    except subprocess.TimeoutExpired:
+        return False, "ffprobe 逾時，無法讀取影片資訊。", {}
+    except Exception as e:
+        return False, f"無法執行 ffprobe：{e}（請確認 ffmpeg 已安裝並在 PATH 中）", {}
+
+    # 優先使用 video stream duration，其次 format duration
+    video_duration = 0.0
+    for stream in data.get("streams", []):
+        if stream.get("codec_type") == "video":
+            try:
+                video_duration = float(stream["duration"])
+            except (KeyError, ValueError):
+                pass
+            break
+
+    if video_duration == 0.0:
+        try:
+            video_duration = float(data.get("format", {}).get("duration", 0))
+        except (ValueError, TypeError):
+            pass
+
+    if video_duration == 0.0:
+        return False, "無法偵測影片時長，請確認影片檔案是否完整且格式正確。", {}
+
+    # ── 3. 時間吻合性檢查（允許 2 秒誤差）────────────────────────────────
+    details = {
+        "video_duration": round(video_duration, 2),
+        "srt_end":        round(srt_end_sec,    2),
+        "segment_count":  segment_count,
+    }
+
+    TOLERANCE = 2.0
+    if srt_end_sec > video_duration + TOLERANCE:
+        diff = round(srt_end_sec - video_duration, 1)
+        return False, (
+            f"字幕時間超出影片長度 {diff} 秒。\n"
+            f"影片時長：{round(video_duration, 1)}s，"
+            f"字幕結束：{round(srt_end_sec, 1)}s\n"
+            f"請確認字幕檔是否對應此影片。"
+        ), details
+
+    return True, None, details
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  STEP 1: TRANSCRIPTION
+# ══════════════════════════════════════════════════════════════════════════════
+
+def transcribe_video(video_path, source_lang="en", progress_callback=None):
+    cb = progress_callback or _noop
+    import whisperx
+
+    cb("transcribing", 5, "載入 WhisperX large-v3 (CUDA int8)...")
+    model = whisperx.load_model(
+        "large-v3", device="cuda", compute_type="int8", language=source_lang,
+    )
+
+    cb("transcribing", 15, "載入音訊...")
+    audio = whisperx.load_audio(video_path)
+
+    cb("transcribing", 25, "轉錄中（批次推理）...")
+    result = model.transcribe(audio, batch_size=16, language=source_lang)
+
+    cb("transcribing", 70, f"對齊時間戳（共 {len(result['segments'])} 段）...")
+    try:
+        model_a, metadata = whisperx.load_align_model(
+            language_code=source_lang, device="cuda"
+        )
+        result = whisperx.align(
+            result["segments"], model_a, metadata, audio,
+            device="cuda", return_char_alignments=False,
+        )
+        cb("transcribing", 95, "對齊完成（CUDA）")
+    except Exception:
+        try:
+            model_a, metadata = whisperx.load_align_model(
+                language_code=source_lang, device="cpu"
+            )
+            result = whisperx.align(
+                result["segments"], model_a, metadata, audio,
+                device="cpu", return_char_alignments=False,
+            )
+            cb("transcribing", 95, "對齊完成（CPU fallback）")
+        except Exception as e2:
+            cb("transcribing", 95, f"對齊跳過：{e2}")
+
+    return result["segments"]
+
+
+def save_src_srt(segments, path, source_lang="en"):
+    kept, skipped, prev_text = [], 0, ""
+
+    expanded = []
+    for seg in segments:
+        expanded.extend(split_long_segment(seg, source_lang))
+
+    for seg in expanded:
+        start = seg.get("start", 0)
+        end = seg.get("end",   0)
+        duration = end - start
+        text = seg.get("text", "").strip()
+
+        if source_lang == "en":
+            text = apply_corrections(text)
+        elif source_lang == "zh":
+            text = to_traditional(text)
+            text = apply_zh_corrections(text)
+
+        if not text:
+            skipped += 1
+            continue
+        if is_hallucination(text, duration, source_lang):
+            skipped += 1
+            continue
+        if text == prev_text:
+            skipped += 1
+            continue
+
+        kept.append((start, end, text))
+        prev_text = text
+
+    print(f"      Filtered {skipped} bad segments → kept {len(kept)}")
+
+    with open(path, "w", encoding="utf-8") as f:
+        for i, (start, end, text) in enumerate(kept, 1):
+            f.write(
+                f"{i}\n{format_time(start)} --> {format_time(end)}\n{text}\n\n")
+
+    return len(kept)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  STEP 1.5: AI CORRECTION (Chinese only)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def correct_zh_srt(srt_path, out_path, progress_callback=None):
+    """
+    用 Ollama 修正中文語音辨識錯誤：
+    1. 同音異字（紙→值、機械學習→機器學習、後團→後端...）
+    2. 英文詞被切斷的假斷行（合併用 N-M. 格式，時間戳自動取首尾）
+    """
+    cb = progress_callback or _noop
+    cb("correcting", 0, "讀取字幕...")
+
+    with open(srt_path, encoding="utf-8") as f:
+        raw_content = f.read().strip()
+
+    blocks = raw_content.split("\n\n")
+    parsed = []
+    for block in blocks:
+        lines = block.split("\n")
+        if len(lines) >= 3:
+            ts_parts = lines[1].split(" --> ")
+            parsed.append({
+                "start": ts_parts[0],
+                "end":   ts_parts[1] if len(ts_parts) > 1 else ts_parts[0],
+                "text":  " ".join(lines[2:]),
+            })
+
+    if not parsed:
+        return
+
+    total = len(parsed)
+    total_calls = (total + BATCH_SIZE - 1) // BATCH_SIZE
+    all_results = []
+
+    for i in range(0, total, BATCH_SIZE):
+        batch = parsed[i:i + BATCH_SIZE]
+        call_num = i // BATCH_SIZE + 1
+        percent = int((call_num / total_calls) * 100)
+
+        numbered = "\n".join(
+            f"{j+1}. {item['text']}" for j, item in enumerate(batch)
+        )
+
+        cb("correcting", percent, f"AI 修正批次 {call_num}/{total_calls}...")
+
+        prompt = (
+            "You are correcting Chinese ASR (speech recognition) subtitles. "
+            "Fix phonetic errors where similar-sounding characters were misrecognized.\n\n"
+            "Common corrections:\n"
+            "- 紙 → 值 (when context is about numerical values/data)\n"
+            "- 機械學習 → 機器學習 (machine learning)\n"
+            "- 後團 → 後端 (backend)\n"
+            "- 大成 → 達成 (achieve/simulate)\n"
+            "- 官方手 → 官方所 (provided by official)\n\n"
+            "STRICT RULES:\n"
+            "- Output EXACTLY the same number of lines as input, no more, no less\n"
+            "- Do NOT merge lines under any circumstance\n"
+            "- Do NOT delete or skip any line\n"
+            "- Keep ALL English terms as-is: OPC UA, FastAPI, Docker, PLC, SCADA, "
+            "Tailscale, Python, WebSocket, WS, DB, AI, TIA, Gate, Port, SET, "
+            "Enable, On, Off, Function Block, SFB, ITO, Grafana\n"
+            "- Traditional Chinese ONLY\n"
+            "- Only fix obvious phonetic errors, do NOT rewrite content\n"
+            "- Output format: '1. text' (single number only, never ranges)\n"
+            "- Output ONLY numbered lines, nothing else\n\n"
+            "Lines to correct:\n" + numbered
+        )
+
+        resp = requests.post(OLLAMA_URL, json={
+            "model":   OLLAMA_MODEL,
+            "prompt":  prompt,
+            "stream":  False,
+            "options": {"temperature": 0},
+        })
+        raw = clean_llm_output(resp.json().get("response", ""))
+
+        entries = []
+        for line in raw.split("\n"):
+            line = line.strip()
+            m = re.match(r'^(\d+)(?:-(\d+))?\.\s+(.+)', line)
+            if m:
+                start_n = int(m.group(1))
+                end_n = int(m.group(2)) if m.group(2) else start_n
+                text = to_traditional(m.group(3).strip())
+                entries.append((start_n, end_n, text))
+
+        if entries:
+            entries.sort(key=lambda x: x[0])
+            covered_up_to = 0
+            sorted_results = []
+
+            for start_n, end_n, text in entries:
+                # 補回 AI 沒處理的 gap（直接用原文）
+                for gap_i in range(covered_up_to, start_n - 1):
+                    item = batch[gap_i]
+                    sorted_results.append((item["start"], item["end"], item["text"]))
+                # 加入 AI 修正（含合併）的段落
+                s_idx = max(0, start_n - 1)
+                e_idx = min(len(batch) - 1, end_n - 1)
+                sorted_results.append((
+                    batch[s_idx]["start"],
+                    batch[e_idx]["end"],
+                    text,
+                ))
+                covered_up_to = end_n
+
+            # 補回 batch 末尾 AI 沒處理的段落
+            for gap_i in range(covered_up_to, len(batch)):
+                item = batch[gap_i]
+                sorted_results.append((item["start"], item["end"], item["text"]))
+
+            all_results.extend(sorted_results)
+        else:
+            for item in batch:
+                all_results.append((item["start"], item["end"], item["text"]))
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        for i, (start, end, text) in enumerate(all_results, 1):
+            f.write(f"{i}\n{start} --> {end}\n{text}\n\n")
+
+    cb("correcting", 100, f"修正完成，共 {len(all_results)} 段")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  STEP 2: TRANSLATION
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _build_translate_prompt(numbered_text, source_lang, target_lang, strict=False):
+    target_name = LANG_DISPLAY.get(target_lang, target_lang)
+    strictness = (
+        f"CRITICAL: Output MUST be in {target_name} ONLY. "
+        if strict else f"Use {target_name} only. "
+    )
+    proper_nouns = (
+        "- Keep proper nouns as-is: Claude Code, MCP, GitHub, API, SDK, "
+        "Puppeteer, CLAUDE.md, Anthropic, etc.\n"
+        if source_lang == "en" else ""
+    )
+    trad_note = (
+        "- Simplified Chinese (简体字) is strictly forbidden.\n"
+        if target_lang in ("zh", "zh-tw") else ""
+    )
+    return (
+        f"{strictness}"
+        f"Translate each numbered subtitle line to {target_name}.\n"
+        "Rules:\n"
+        "- Output ONLY numbered translations in the same format\n"
+        "- No notes, no explanations, no original text in output\n"
+        + proper_nouns + trad_note +
+        "- Format exactly: 1. 翻譯文字\n\n"
+        "Lines to translate:\n" + numbered_text
+    )
+
+
+def _call_translate(numbered_text, source_lang, target_lang, strict=False):
+    prompt = _build_translate_prompt(
+        numbered_text, source_lang, target_lang, strict)
+    resp = requests.post(OLLAMA_URL, json={
+        "model":   OLLAMA_MODEL,
+        "prompt":  prompt,
+        "stream":  False,
+        "options": {"temperature": 0},
+    })
+    raw = clean_llm_output(resp.json().get("response", ""))
+
+    result = {}
+    for line in raw.split("\n"):
+        line = line.strip()
+        m = re.match(r'^(\d+)\.\s+(.+)', line)
+        if m:
+            result[int(m.group(1))] = m.group(2).strip()
+    return result
+
+
+def translate_srt(src_path, out_path, source_lang="en", target_lang="zh-tw",
+                  progress_callback=None):
+    cb = progress_callback or _noop
+
+    with open(src_path, encoding="utf-8") as f:
+        blocks = f.read().strip().split("\n\n")
+
+    parsed = []
+    for block in blocks:
+        lines = block.split("\n")
+        if len(lines) >= 3:
+            parsed.append({
+                "idx":       lines[0],
+                "timestamp": lines[1],
+                "en":        " ".join(lines[2:]),
+            })
+
+    total = len(parsed)
+    total_calls = (total + BATCH_SIZE - 1) // BATCH_SIZE
+    results = []
+    need_trad = target_lang in ("zh", "zh-tw")
+
+    for i in range(0, total, BATCH_SIZE):
+        batch = parsed[i:i + BATCH_SIZE]
+        call_num = i // BATCH_SIZE + 1
+        percent = int((call_num / total_calls) * 100)
+        numbered = "\n".join(
+            f"{j+1}. {item['en']}" for j, item in enumerate(batch))
+
+        cb("translating", percent, f"翻譯批次 {call_num}/{total_calls}...")
+        zh_map = _call_translate(numbered, source_lang, target_lang)
+
+        combined = " ".join(zh_map.values())
+        if len(zh_map) < len(batch) or (need_trad and is_mostly_simplified(combined)):
+            cb("translating", percent, f"批次 {call_num} 重試（嚴格模式）...")
+            zh_map2 = _call_translate(
+                numbered, source_lang, target_lang, strict=True)
+            zh_map.update(
+                {k: v for k, v in zh_map2.items() if k not in zh_map})
+
+        for j, item in enumerate(batch):
+            zh = zh_map.get(j + 1, item["en"])
+            if need_trad:
+                zh = to_traditional(zh)
+            results.append(f"{item['idx']}\n{item['timestamp']}\n{zh}")
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n\n".join(results))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  STEP 3: NOTES
+# ══════════════════════════════════════════════════════════════════════════════
+
+def generate_notes(src_path, notes_path, source_lang="en", progress_callback=None):
+    cb = progress_callback or _noop
+    cb("notes", 10, "整理逐字稿...")
+
+    with open(src_path, encoding="utf-8") as f:
+        content = f.read()
+
+    lines = [
+        l.strip() for l in content.split("\n")
+        if l.strip() and not l.strip().isdigit() and "-->" not in l
+    ]
+    transcript = " ".join(lines)
+
+    prompt = (
+        "You are a professional content organizer. "
+        "Organize the following lecture transcript into Traditional Chinese (繁體中文) notes. "
+        "Never use Simplified Chinese.\n\n"
+        "Format:\n## [Topic in Traditional Chinese]\n- key point\n\n"
+        "End with:\n## 核心摘要\n3-5 sentence summary in Traditional Chinese.\n\n"
+        f"Transcript:\n{transcript[:10000]}"
+    )
+
+    cb("notes", 30, "生成筆記（Ollama）...")
+    resp = requests.post(OLLAMA_URL, json={
+        "model":   OLLAMA_MODEL,
+        "prompt":  prompt,
+        "stream":  False,
+        "options": {"temperature": 0},
+    })
+    notes = to_traditional(clean_llm_output(resp.json().get("response", "")))
+
+    with open(notes_path, "w", encoding="utf-8") as f:
+        f.write(notes)
+
+    cb("notes", 100, "筆記完成")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  STEP 4: BURN SUBTITLES (ffmpeg)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def burn_subtitles(video_path, srt_path, output_path):
+    video_path = Path(video_path)
+    srt_path = Path(srt_path)
+    output_path = Path(output_path)
+
+    cwd = video_path.parent
+
+    style = (
+        "FontName=Microsoft JhengHei,"
+        "FontSize=20,Bold=0,"
+        "PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000,"
+        "Outline=2,Shadow=1,"
+        "MarginV=35,Alignment=2"
+    )
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-hwaccel", "cuda",
+        "-i", video_path.name,
+        "-vf", f"subtitles={srt_path.name}:force_style='{style}'",
+        "-c:v", "h264_nvenc",
+        "-preset", "p4",
+        "-c:a", "copy",
+        output_path.name,
+    ]
+
+    result = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg 失敗:\n{result.stderr[-2000:]}")
+</file>
+
+<file path="backend/Requirements.txt">
+# Subtitle App — Backend Dependencies
+# Install: pip install -r requirements.txt --break-system-packages
+#
+# Already in your base env (no need to reinstall):
+#   whisperx==3.8.6
+#   torch 2.8.0+cu128
+#   opencc-python-reimplemented
+#   requests
+
+flask>=3.0.0
+flask-cors>=4.0.0
+werkzeug>=3.0.0
+</file>
+
+<file path="frontend/.gitignore">
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+</file>
+
+<file path="frontend/eslint.config.js">
+import js from '@eslint/js'
+import globals from 'globals'
+import reactHooks from 'eslint-plugin-react-hooks'
+import reactRefresh from 'eslint-plugin-react-refresh'
+import { defineConfig, globalIgnores } from 'eslint/config'
+
+export default defineConfig([
+  globalIgnores(['dist']),
+  {
+    files: ['**/*.{js,jsx}'],
+    extends: [
+      js.configs.recommended,
+      reactHooks.configs.flat.recommended,
+      reactRefresh.configs.vite,
+    ],
+    languageOptions: {
+      globals: globals.browser,
+      parserOptions: { ecmaFeatures: { jsx: true } },
+    },
+  },
+])
+</file>
+
+<file path="frontend/index.html">
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>frontend</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+</file>
+
+<file path="frontend/package.json">
+{
+  "name": "frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@tailwindcss/vite": "^4.3.1",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.0.1",
+    "eslint": "^10.3.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.2",
+    "globals": "^17.6.0",
+    "tailwindcss": "^4.3.1",
+    "vite": "^8.0.12"
+  }
+}
+</file>
+
+<file path="frontend/public/favicon.svg">
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="46" fill="none" viewBox="0 0 48 46"><path fill="#863bff" d="M25.946 44.938c-.664.845-2.021.375-2.021-.698V33.937a2.26 2.26 0 0 0-2.262-2.262H10.287c-.92 0-1.456-1.04-.92-1.788l7.48-10.471c1.07-1.497 0-3.578-1.842-3.578H1.237c-.92 0-1.456-1.04-.92-1.788L10.013.474c.214-.297.556-.474.92-.474h28.894c.92 0 1.456 1.04.92 1.788l-7.48 10.471c-1.07 1.498 0 3.579 1.842 3.579h11.377c.943 0 1.473 1.088.89 1.83L25.947 44.94z" style="fill:#863bff;fill:color(display-p3 .5252 .23 1);fill-opacity:1"/><mask id="a" width="48" height="46" x="0" y="0" maskUnits="userSpaceOnUse" style="mask-type:alpha"><path fill="#000" d="M25.842 44.938c-.664.844-2.021.375-2.021-.698V33.937a2.26 2.26 0 0 0-2.262-2.262H10.183c-.92 0-1.456-1.04-.92-1.788l7.48-10.471c1.07-1.498 0-3.579-1.842-3.579H1.133c-.92 0-1.456-1.04-.92-1.787L9.91.473c.214-.297.556-.474.92-.474h28.894c.92 0 1.456 1.04.92 1.788l-7.48 10.471c-1.07 1.498 0 3.578 1.842 3.578h11.377c.943 0 1.473 1.088.89 1.832L25.843 44.94z" style="fill:#000;fill-opacity:1"/></mask><g mask="url(#a)"><g filter="url(#b)"><ellipse cx="5.508" cy="14.704" fill="#ede6ff" rx="5.508" ry="14.704" style="fill:#ede6ff;fill:color(display-p3 .9275 .9033 1);fill-opacity:1" transform="matrix(.00324 1 1 -.00324 -4.47 31.516)"/></g><g filter="url(#c)"><ellipse cx="10.399" cy="29.851" fill="#ede6ff" rx="10.399" ry="29.851" style="fill:#ede6ff;fill:color(display-p3 .9275 .9033 1);fill-opacity:1" transform="matrix(.00324 1 1 -.00324 -39.328 7.883)"/></g><g filter="url(#d)"><ellipse cx="5.508" cy="30.487" fill="#7e14ff" rx="5.508" ry="30.487" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(89.814 -25.913 -14.639)scale(1 -1)"/></g><g filter="url(#e)"><ellipse cx="5.508" cy="30.599" fill="#7e14ff" rx="5.508" ry="30.599" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(89.814 -32.644 -3.334)scale(1 -1)"/></g><g filter="url(#f)"><ellipse cx="5.508" cy="30.599" fill="#7e14ff" rx="5.508" ry="30.599" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="matrix(.00324 1 1 -.00324 -34.34 30.47)"/></g><g filter="url(#g)"><ellipse cx="14.072" cy="22.078" fill="#ede6ff" rx="14.072" ry="22.078" style="fill:#ede6ff;fill:color(display-p3 .9275 .9033 1);fill-opacity:1" transform="rotate(93.35 24.506 48.493)scale(-1 1)"/></g><g filter="url(#h)"><ellipse cx="3.47" cy="21.501" fill="#7e14ff" rx="3.47" ry="21.501" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(89.009 28.708 47.59)scale(-1 1)"/></g><g filter="url(#i)"><ellipse cx="3.47" cy="21.501" fill="#7e14ff" rx="3.47" ry="21.501" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(89.009 28.708 47.59)scale(-1 1)"/></g><g filter="url(#j)"><ellipse cx=".387" cy="8.972" fill="#7e14ff" rx="4.407" ry="29.108" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(39.51 .387 8.972)"/></g><g filter="url(#k)"><ellipse cx="47.523" cy="-6.092" fill="#7e14ff" rx="4.407" ry="29.108" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(37.892 47.523 -6.092)"/></g><g filter="url(#l)"><ellipse cx="41.412" cy="6.333" fill="#47bfff" rx="5.971" ry="9.665" style="fill:#47bfff;fill:color(display-p3 .2799 .748 1);fill-opacity:1" transform="rotate(37.892 41.412 6.333)"/></g><g filter="url(#m)"><ellipse cx="-1.879" cy="38.332" fill="#7e14ff" rx="4.407" ry="29.108" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(37.892 -1.88 38.332)"/></g><g filter="url(#n)"><ellipse cx="-1.879" cy="38.332" fill="#7e14ff" rx="4.407" ry="29.108" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(37.892 -1.88 38.332)"/></g><g filter="url(#o)"><ellipse cx="35.651" cy="29.907" fill="#7e14ff" rx="4.407" ry="29.108" style="fill:#7e14ff;fill:color(display-p3 .4922 .0767 1);fill-opacity:1" transform="rotate(37.892 35.651 29.907)"/></g><g filter="url(#p)"><ellipse cx="38.418" cy="32.4" fill="#47bfff" rx="5.971" ry="15.297" style="fill:#47bfff;fill:color(display-p3 .2799 .748 1);fill-opacity:1" transform="rotate(37.892 38.418 32.4)"/></g></g><defs><filter id="b" width="60.045" height="41.654" x="-19.77" y="16.149" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="7.659"/></filter><filter id="c" width="90.34" height="51.437" x="-54.613" y="-7.533" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="7.659"/></filter><filter id="d" width="79.355" height="29.4" x="-49.64" y="2.03" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="e" width="79.579" height="29.4" x="-45.045" y="20.029" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="f" width="79.579" height="29.4" x="-43.513" y="21.178" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="g" width="74.749" height="58.852" x="15.756" y="-17.901" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="7.659"/></filter><filter id="h" width="61.377" height="25.362" x="23.548" y="2.284" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="i" width="61.377" height="25.362" x="23.548" y="2.284" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="j" width="56.045" height="63.649" x="-27.636" y="-22.853" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="k" width="54.814" height="64.646" x="20.116" y="-38.415" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="l" width="33.541" height="35.313" x="24.641" y="-11.323" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="m" width="54.814" height="64.646" x="-29.286" y="6.009" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="n" width="54.814" height="64.646" x="-29.286" y="6.009" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="o" width="54.814" height="64.646" x="8.244" y="-2.416" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter><filter id="p" width="39.409" height="43.623" x="18.713" y="10.588" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17158" stdDeviation="4.596"/></filter></defs></svg>
+</file>
+
+<file path="frontend/public/icons.svg">
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="bluesky-icon" viewBox="0 0 16 17">
+    <g clip-path="url(#bluesky-clip)"><path fill="#08060d" d="M7.75 7.735c-.693-1.348-2.58-3.86-4.334-5.097-1.68-1.187-2.32-.981-2.74-.79C.188 2.065.1 2.812.1 3.251s.241 3.602.398 4.13c.52 1.744 2.367 2.333 4.07 2.145-2.495.37-4.71 1.278-1.805 4.512 3.196 3.309 4.38-.71 4.987-2.746.608 2.036 1.307 5.91 4.93 2.746 2.72-2.746.747-4.143-1.747-4.512 1.702.189 3.55-.4 4.07-2.145.156-.528.397-3.691.397-4.13s-.088-1.186-.575-1.406c-.42-.19-1.06-.395-2.741.79-1.755 1.24-3.64 3.752-4.334 5.099"/></g>
+    <defs><clipPath id="bluesky-clip"><path fill="#fff" d="M.1.85h15.3v15.3H.1z"/></clipPath></defs>
+  </symbol>
+  <symbol id="discord-icon" viewBox="0 0 20 19">
+    <path fill="#08060d" d="M16.224 3.768a14.5 14.5 0 0 0-3.67-1.153c-.158.286-.343.67-.47.976a13.5 13.5 0 0 0-4.067 0c-.128-.306-.317-.69-.476-.976A14.4 14.4 0 0 0 3.868 3.77C1.546 7.28.916 10.703 1.231 14.077a14.7 14.7 0 0 0 4.5 2.306q.545-.748.965-1.587a9.5 9.5 0 0 1-1.518-.74q.191-.14.372-.293c2.927 1.369 6.107 1.369 8.999 0q.183.152.372.294-.723.437-1.52.74.418.838.963 1.588a14.6 14.6 0 0 0 4.504-2.308c.37-3.911-.63-7.302-2.644-10.309m-9.13 8.234c-.878 0-1.599-.82-1.599-1.82 0-.998.705-1.82 1.6-1.82.894 0 1.614.82 1.599 1.82.001 1-.705 1.82-1.6 1.82m5.91 0c-.878 0-1.599-.82-1.599-1.82 0-.998.705-1.82 1.6-1.82.893 0 1.614.82 1.599 1.82 0 1-.706 1.82-1.6 1.82"/>
+  </symbol>
+  <symbol id="documentation-icon" viewBox="0 0 21 20">
+    <path fill="none" stroke="#aa3bff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="m15.5 13.333 1.533 1.322c.645.555.967.833.967 1.178s-.322.623-.967 1.179L15.5 18.333m-3.333-5-1.534 1.322c-.644.555-.966.833-.966 1.178s.322.623.966 1.179l1.534 1.321"/>
+    <path fill="none" stroke="#aa3bff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="M17.167 10.836v-4.32c0-1.41 0-2.117-.224-2.68-.359-.906-1.118-1.621-2.08-1.96-.599-.21-1.349-.21-2.848-.21-2.623 0-3.935 0-4.983.369-1.684.591-3.013 1.842-3.641 3.428C3 6.449 3 7.684 3 10.154v2.122c0 2.558 0 3.838.706 4.726q.306.383.713.671c.76.536 1.79.64 3.581.66"/>
+    <path fill="none" stroke="#aa3bff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="M3 10a2.78 2.78 0 0 1 2.778-2.778c.555 0 1.209.097 1.748-.047.48-.129.854-.503.982-.982.145-.54.048-1.194.048-1.749a2.78 2.78 0 0 1 2.777-2.777"/>
+  </symbol>
+  <symbol id="github-icon" viewBox="0 0 19 19">
+    <path fill="#08060d" fill-rule="evenodd" d="M9.356 1.85C5.05 1.85 1.57 5.356 1.57 9.694a7.84 7.84 0 0 0 5.324 7.44c.387.079.528-.168.528-.376 0-.182-.013-.805-.013-1.454-2.165.467-2.616-.935-2.616-.935-.349-.91-.864-1.143-.864-1.143-.71-.48.051-.48.051-.48.787.051 1.2.805 1.2.805.695 1.194 1.817.857 2.268.649.064-.507.27-.857.49-1.052-1.728-.182-3.545-.857-3.545-3.87 0-.857.31-1.558.8-2.104-.078-.195-.349-1 .077-2.078 0 0 .657-.208 2.14.805a7.5 7.5 0 0 1 1.946-.26c.657 0 1.328.092 1.946.26 1.483-1.013 2.14-.805 2.14-.805.426 1.078.155 1.883.078 2.078.502.546.799 1.247.799 2.104 0 3.013-1.818 3.675-3.558 3.87.284.247.528.714.528 1.454 0 1.052-.012 1.896-.012 2.156 0 .208.142.455.528.377a7.84 7.84 0 0 0 5.324-7.441c.013-4.338-3.48-7.844-7.773-7.844" clip-rule="evenodd"/>
+  </symbol>
+  <symbol id="social-icon" viewBox="0 0 20 20">
+    <path fill="none" stroke="#aa3bff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="M12.5 6.667a4.167 4.167 0 1 0-8.334 0 4.167 4.167 0 0 0 8.334 0"/>
+    <path fill="none" stroke="#aa3bff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="M2.5 16.667a5.833 5.833 0 0 1 8.75-5.053m3.837.474.513 1.035c.07.144.257.282.414.309l.93.155c.596.1.736.536.307.965l-.723.73a.64.64 0 0 0-.152.531l.207.903c.164.715-.213.991-.84.618l-.872-.52a.63.63 0 0 0-.577 0l-.872.52c-.624.373-1.003.094-.84-.618l.207-.903a.64.64 0 0 0-.152-.532l-.723-.729c-.426-.43-.289-.864.306-.964l.93-.156a.64.64 0 0 0 .412-.31l.513-1.034c.28-.562.735-.562 1.012 0"/>
+  </symbol>
+  <symbol id="x-icon" viewBox="0 0 19 19">
+    <path fill="#08060d" fill-rule="evenodd" d="M1.893 1.98c.052.072 1.245 1.769 2.653 3.77l2.892 4.114c.183.261.333.48.333.486s-.068.089-.152.183l-.522.593-.765.867-3.597 4.087c-.375.426-.734.834-.798.905a1 1 0 0 0-.118.148c0 .01.236.017.664.017h.663l.729-.83c.4-.457.796-.906.879-.999a692 692 0 0 0 1.794-2.038c.034-.037.301-.34.594-.675l.551-.624.345-.392a7 7 0 0 1 .34-.374c.006 0 .93 1.306 2.052 2.903l2.084 2.965.045.063h2.275c1.87 0 2.273-.003 2.266-.021-.008-.02-1.098-1.572-3.894-5.547-2.013-2.862-2.28-3.246-2.273-3.266.008-.019.282-.332 2.085-2.38l2-2.274 1.567-1.782c.022-.028-.016-.03-.65-.03h-.674l-.3.342a871 871 0 0 1-1.782 2.025c-.067.075-.405.458-.75.852a100 100 0 0 1-.803.91c-.148.172-.299.344-.99 1.127-.304.343-.32.358-.345.327-.015-.019-.904-1.282-1.976-2.808L6.365 1.85H1.8zm1.782.91 8.078 11.294c.772 1.08 1.413 1.973 1.425 1.984.016.017.241.02 1.05.017l1.03-.004-2.694-3.766L7.796 5.75 5.722 2.852l-1.039-.004-1.039-.004z" clip-rule="evenodd"/>
+  </symbol>
+</svg>
+</file>
+
+<file path="frontend/src/App.css">
+.counter {
+  font-size: 16px;
+  padding: 5px 10px;
+  border-radius: 5px;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 2px solid transparent;
+  transition: border-color 0.3s;
+  margin-bottom: 24px;
+
+  &:hover {
+    border-color: var(--accent-border);
+  }
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.hero {
+  position: relative;
+
+  .base,
+  .framework,
+  .vite {
+    inset-inline: 0;
+    margin: 0 auto;
+  }
+
+  .base {
+    width: 170px;
+    position: relative;
+    z-index: 0;
+  }
+
+  .framework,
+  .vite {
+    position: absolute;
+  }
+
+  .framework {
+    z-index: 1;
+    top: 34px;
+    height: 28px;
+    transform: perspective(2000px) rotateZ(300deg) rotateX(44deg) rotateY(39deg)
+      scale(1.4);
+  }
+
+  .vite {
+    z-index: 0;
+    top: 107px;
+    height: 26px;
+    width: auto;
+    transform: perspective(2000px) rotateZ(300deg) rotateX(40deg) rotateY(39deg)
+      scale(0.8);
+  }
+}
+
+#center {
+  display: flex;
+  flex-direction: column;
+  gap: 25px;
+  place-content: center;
+  place-items: center;
+  flex-grow: 1;
+
+  @media (max-width: 1024px) {
+    padding: 32px 20px 24px;
+    gap: 18px;
+  }
+}
+
+#next-steps {
+  display: flex;
+  border-top: 1px solid var(--border);
+  text-align: left;
+
+  & > div {
+    flex: 1 1 0;
+    padding: 32px;
+    @media (max-width: 1024px) {
+      padding: 24px 20px;
+    }
+  }
+
+  .icon {
+    margin-bottom: 16px;
+    width: 22px;
+    height: 22px;
+  }
+
+  @media (max-width: 1024px) {
+    flex-direction: column;
+    text-align: center;
+  }
+}
+
+#docs {
+  border-right: 1px solid var(--border);
+
+  @media (max-width: 1024px) {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+}
+
+#next-steps ul {
+  list-style: none;
+  padding: 0;
+  display: flex;
+  gap: 8px;
+  margin: 32px 0 0;
+
+  .logo {
+    height: 18px;
+  }
+
+  a {
+    color: var(--text-h);
+    font-size: 16px;
+    border-radius: 6px;
+    background: var(--social-bg);
+    display: flex;
+    padding: 6px 12px;
+    align-items: center;
+    gap: 8px;
+    text-decoration: none;
+    transition: box-shadow 0.3s;
+
+    &:hover {
+      box-shadow: var(--shadow);
+    }
+    .button-icon {
+      height: 18px;
+      width: 18px;
+    }
+  }
+
+  @media (max-width: 1024px) {
+    margin-top: 20px;
+    flex-wrap: wrap;
+    justify-content: center;
+
+    li {
+      flex: 1 1 calc(50% - 8px);
+    }
+
+    a {
+      width: 100%;
+      justify-content: center;
+      box-sizing: border-box;
+    }
+  }
+}
+
+#spacer {
+  height: 88px;
+  border-top: 1px solid var(--border);
+  @media (max-width: 1024px) {
+    height: 48px;
+  }
+}
+
+.ticks {
+  position: relative;
+  width: 100%;
+
+  &::before,
+  &::after {
+    content: '';
+    position: absolute;
+    top: -4.5px;
+    border: 5px solid transparent;
+  }
+
+  &::before {
+    left: 0;
+    border-left-color: var(--border);
+  }
+  &::after {
+    right: 0;
+    border-right-color: var(--border);
+  }
+}
+</file>
+
+<file path="frontend/src/App.jsx">
+import { useState, useEffect, useRef, useCallback } from "react";
+
+// ──────────────────────────────────────────────────────────────────
+//  Constants
+// ──────────────────────────────────────────────────────────────────
+
+const SOURCE_LANGS = [
+  { value: "en", label: "英文" },
+  { value: "zh", label: "中文" },
+];
+
+const TARGET_LANGS = {
+  en: [
+    { value: "zh-tw", label: "繁體中文" },
+    { value: "ja", label: "日文" },
+  ],
+  zh: [
+    { value: "en", label: "英文" },
+    { value: "ja", label: "日文" },
+  ],
+};
+
+const STEP_LIST = [
+  { key: "transcribing", label: "轉錄" },
+  { key: "correcting", label: "AI修正" },
+  { key: "translating", label: "翻譯" },
+  { key: "notes", label: "筆記" },
+];
+
+const VIDEO_EXTS = ["mp4", "mov", "avi", "mkv", "webm", "m4v"];
+
+// ──────────────────────────────────────────────────────────────────
+//  Sub-components
+// ──────────────────────────────────────────────────────────────────
+
+function StepIndicator({ step }) {
+  const idx = STEP_LIST.findIndex((s) => s.key === step);
+  return (
+    <div className="flex items-start justify-center mb-6">
+      {STEP_LIST.map((s, i) => (
+        <div key={s.key} className="flex items-center">
+          {i > 0 && (
+            <div
+              className={`w-12 h-px mt-1.5 ${i <= idx ? "bg-blue-500" : "bg-zinc-700"}`}
+            />
+          )}
+          <div className="flex flex-col items-center gap-1.5 px-1">
+            <div
+              className={`w-3 h-3 rounded-full transition-all ${
+                i < idx
+                  ? "bg-blue-500"
+                  : i === idx
+                    ? "bg-blue-400 ring-4 ring-blue-400/20 animate-pulse"
+                    : "bg-zinc-700"
+              }`}
+            />
+            <span
+              className={`text-xs font-medium ${
+                i <= idx ? "text-blue-400" : "text-zinc-600"
+              }`}
+            >
+              {s.label}
+            </span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SegBtn({ active, onClick, children }) {
+  return (
+    <button
+      onClick={onClick}
+      className={`flex-1 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+        active
+          ? "bg-blue-600 text-white"
+          : "bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function InfoRow({ label, value }) {
+  return (
+    <div className="flex justify-between text-sm">
+      <span className="text-zinc-500">{label}</span>
+      <span className="text-zinc-200 font-medium">{value}</span>
+    </div>
+  );
+}
+
+function fmtSec(s) {
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return `${m}:${sec.toString().padStart(2, "0")} (${s}s)`;
+}
+
+// ──────────────────────────────────────────────────────────────────
+//  App
+// ──────────────────────────────────────────────────────────────────
+
+export default function App() {
+  // ── Mode ────────────────────────────────────────────────────────
+  const [mode, setMode] = useState("generate"); // 'generate' | 'merge'
+
+  // ── Common state ────────────────────────────────────────────────
+  const [status, setStatus] = useState("idle");
+  const [jobId, setJobId] = useState(null);
+  const [step, setStep] = useState("");
+  const [percent, setPercent] = useState(0);
+  const [message, setMessage] = useState("");
+  const [files, setFiles] = useState({});
+  const [videoFile, setVideoFile] = useState(null);
+  const [videoName, setVideoName] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  const [error, setError] = useState("");
+
+  // ── Generate mode state ─────────────────────────────────────────
+  const [sourceLang, setSourceLang] = useState("en");
+  const [targetLang, setTargetLang] = useState("zh-tw");
+  const [srcSrt, setSrcSrt] = useState("");
+  const [translatedSrt, setTranslatedSrt] = useState("");
+  const [activeTab, setActiveTab] = useState("translated");
+  const [burnType, setBurnType] = useState("translated");
+  const [savingMsg, setSavingMsg] = useState("");
+
+  // ── Merge mode state ────────────────────────────────────────────
+  const [srtFile, setSrtFile] = useState(null);
+  const [srtName, setSrtName] = useState("");
+  const [mergeError, setMergeError] = useState(null); // modal error
+  const [mergeDetails, setMergeDetails] = useState(null); // validation results
+
+  const fileInputRef = useRef(null);
+  const srtInputRef = useRef(null);
+  const pollRef = useRef(null);
+
+  // ── Effects ─────────────────────────────────────────────────────
+
+  useEffect(() => {
+    const targets = TARGET_LANGS[sourceLang];
+    if (!targets.find((t) => t.value === targetLang)) {
+      setTargetLang(targets[0].value);
+    }
+  }, [sourceLang]);
+
+  // SSE: transcription + translation + notes
+  useEffect(() => {
+    if (status !== "processing" || !jobId) return;
+    const es = new EventSource(`/api/progress/${jobId}`);
+    es.onmessage = async (e) => {
+      const data = JSON.parse(e.data);
+      if (data.heartbeat) return;
+      setStep(data.step);
+      setPercent(data.percent);
+      setMessage(data.message);
+      if (data.error) {
+        setError(data.error);
+        setStatus("error");
+        es.close();
+        return;
+      }
+      if (data.done) {
+        es.close();
+        const [sr, tr] = await Promise.all([
+          fetch(`/api/subtitle/${jobId}/src`).then((r) => r.text()),
+          fetch(`/api/subtitle/${jobId}/translated`).then((r) => r.text()),
+        ]);
+        setSrcSrt(sr);
+        setTranslatedSrt(tr);
+        setStatus("done");
+      }
+    };
+    es.onerror = () => {
+      setError("SSE 連線中斷，請重新整理頁面");
+      setStatus("error");
+      es.close();
+    };
+    return () => es.close();
+  }, [status, jobId]);
+
+  // Poll burn status
+  useEffect(() => {
+    if (status !== "burning" || !jobId) return;
+    pollRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/status/${jobId}`);
+        const data = await res.json();
+        if (data.status === "burn_done") {
+          clearInterval(pollRef.current);
+          setFiles(data.files);
+          setStatus("burn_done");
+        } else if (data.status === "error") {
+          clearInterval(pollRef.current);
+          setError(data.message || "燒錄失敗");
+          setStatus("error");
+        }
+      } catch {
+        clearInterval(pollRef.current);
+        setError("無法取得燒錄狀態");
+        setStatus("error");
+      }
+    }, 2000);
+    return () => clearInterval(pollRef.current);
+  }, [status, jobId]);
+
+  // ── Handlers ────────────────────────────────────────────────────
+
+  const handleVideoFile = useCallback((file) => {
+    if (!file) return;
+    const ext = file.name.split(".").pop().toLowerCase();
+    if (!VIDEO_EXTS.includes(ext)) {
+      setError(`不支援的格式：.${ext}`);
+      return;
+    }
+    setError("");
+    setVideoFile(file);
+    setVideoName(file.name);
+  }, []);
+
+  const handleSrtFile = useCallback((file) => {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".srt")) {
+      setMergeError("字幕檔必須是 .srt 格式");
+      return;
+    }
+    setSrtFile(file);
+    setSrtName(file.name);
+  }, []);
+
+  const handleDrop = useCallback(
+    (e) => {
+      e.preventDefault();
+      setDragOver(false);
+      handleVideoFile(e.dataTransfer.files[0]);
+    },
+    [handleVideoFile],
+  );
+
+  // Generate mode: start full pipeline
+  const handleStart = async () => {
+    if (!videoFile) return;
+    setStatus("uploading");
+    setError("");
+    try {
+      const formData = new FormData();
+      formData.append("video", videoFile);
+      formData.append("source_lang", sourceLang);
+      formData.append("target_lang", targetLang);
+
+      const upRes = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      if (!upRes.ok) {
+        const b = await upRes.json().catch(() => ({}));
+        throw new Error(b.error || "上傳失敗");
+      }
+      const { job_id } = await upRes.json();
+      setJobId(job_id);
+
+      const procRes = await fetch(`/api/process/${job_id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_lang: sourceLang,
+          target_lang: targetLang,
+        }),
+      });
+      if (!procRes.ok) throw new Error("無法啟動處理程序");
+      setStatus("processing");
+    } catch (e) {
+      setError(e.message);
+      setStatus("idle");
+    }
+  };
+
+  // Merge mode: upload + validate
+  const handleMergeValidate = async () => {
+    if (!videoFile || !srtFile) return;
+    setStatus("uploading");
+    setMergeError(null);
+    setMergeDetails(null);
+    try {
+      const formData = new FormData();
+      formData.append("video", videoFile);
+      formData.append("srt", srtFile);
+
+      const res = await fetch("/api/upload-merge", {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        setMergeError(data.error || "驗證失敗");
+        setMergeDetails(data.details || null);
+        setStatus("idle");
+        return;
+      }
+
+      setJobId(data.job_id);
+      setMergeDetails(data);
+      setStatus("merge_ready");
+    } catch (e) {
+      setMergeError(e.message);
+      setStatus("idle");
+    }
+  };
+
+  // Merge mode: confirmed, start burning
+  const handleMergeConfirm = async () => {
+    try {
+      const res = await fetch(`/api/burn/${jobId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ srt_type: "src" }),
+      });
+      if (!res.ok) throw new Error("無法啟動燒錄");
+      setStatus("burning");
+    } catch (e) {
+      setMergeError(e.message);
+    }
+  };
+
+  const handleSave = async () => {
+    const body = activeTab === "src" ? srcSrt : translatedSrt;
+    setSavingMsg("儲存中...");
+    try {
+      await fetch(`/api/subtitle/${jobId}/${activeTab}`, {
+        method: "PUT",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body,
+      });
+      setSavingMsg("已儲存 ✓");
+    } catch {
+      setSavingMsg("儲存失敗");
+    }
+    setTimeout(() => setSavingMsg(""), 2500);
+  };
+
+  const handleBurn = async () => {
+    try {
+      const res = await fetch(`/api/burn/${jobId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ srt_type: burnType }),
+      });
+      if (!res.ok) throw new Error("無法啟動燒錄");
+      setStatus("burning");
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  const handleDownload = (type) => {
+    const a = document.createElement("a");
+    a.href = `/api/download/${jobId}/${type}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const switchMode = (m) => {
+    setMode(m);
+    setVideoFile(null);
+    setVideoName("");
+    setSrtFile(null);
+    setSrtName("");
+    setError("");
+  };
+
+  const reset = () => {
+    clearInterval(pollRef.current);
+    setStatus("idle");
+    setJobId(null);
+    setStep("");
+    setPercent(0);
+    setMessage("");
+    setFiles({});
+    setVideoFile(null);
+    setVideoName("");
+    setSrcSrt("");
+    setTranslatedSrt("");
+    setError("");
+    setSavingMsg("");
+    setSrtFile(null);
+    setSrtName("");
+    setMergeError(null);
+    setMergeDetails(null);
+  };
+
+  // ── Derived ─────────────────────────────────────────────────────
+  const showEditor =
+    (status === "done" || status === "burn_done") && mode === "generate";
+
+  // ── Render ──────────────────────────────────────────────────────
+  return (
+    <div className="min-h-screen bg-zinc-950 text-white">
+      {/* Header */}
+      <header className="border-b border-zinc-800 px-6 py-4">
+        <div className="max-w-2xl mx-auto flex items-center justify-between">
+          <h1 className="font-semibold tracking-tight">🎬 字幕生成器</h1>
+          {status !== "idle" && (
+            <button
+              onClick={reset}
+              className="text-sm text-zinc-500 hover:text-white transition-colors cursor-pointer"
+            >
+              ← 重新開始
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className="max-w-2xl mx-auto px-6 py-8 space-y-5">
+        {/* ── Mode toggle (idle only) ──────────────────────────── */}
+        {status === "idle" && (
+          <div className="flex gap-1 bg-zinc-900 border border-zinc-800 p-1 rounded-xl">
+            <button
+              onClick={() => switchMode("generate")}
+              className={`flex-1 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                mode === "generate"
+                  ? "bg-blue-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              🎤 自動生成字幕
+            </button>
+            <button
+              onClick={() => switchMode("merge")}
+              className={`flex-1 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                mode === "merge"
+                  ? "bg-blue-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              🔗 直接合併字幕
+            </button>
+          </div>
+        )}
+
+        {/* ── IDLE — Generate mode ─────────────────────────────── */}
+        {status === "idle" && mode === "generate" && (
+          <>
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`cursor-pointer rounded-xl border-2 border-dashed p-14 text-center transition-all select-none ${
+                dragOver
+                  ? "border-blue-400 bg-blue-500/10"
+                  : videoFile
+                    ? "border-emerald-500/60 bg-emerald-500/5"
+                    : "border-zinc-700 hover:border-zinc-500 hover:bg-zinc-900/60"
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="video/*"
+                className="hidden"
+                onChange={(e) => handleVideoFile(e.target.files[0])}
+              />
+              {videoFile ? (
+                <>
+                  <div className="text-3xl mb-3">✅</div>
+                  <p className="font-medium text-emerald-400 truncate px-4">
+                    {videoName}
+                  </p>
+                  <p className="text-sm text-zinc-500 mt-1">點擊重新選擇</p>
+                </>
+              ) : (
+                <>
+                  <div className="text-3xl mb-3">🎬</div>
+                  <p className="font-medium">拖曳影片到這裡</p>
+                  <p className="text-sm text-zinc-500 mt-1">或點擊選擇檔案</p>
+                  <p className="text-xs text-zinc-600 mt-3">
+                    MP4 · MOV · MKV · AVI · WebM
+                  </p>
+                </>
+              )}
+            </div>
+
+            <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-5 space-y-4">
+              <p className="text-xs font-medium text-zinc-500 uppercase tracking-wider">
+                語言設定
+              </p>
+              <div className="grid grid-cols-2 gap-5">
+                <div className="space-y-2">
+                  <p className="text-xs text-zinc-600">影片語言</p>
+                  <div className="flex gap-2">
+                    {SOURCE_LANGS.map((l) => (
+                      <SegBtn
+                        key={l.value}
+                        active={sourceLang === l.value}
+                        onClick={() => setSourceLang(l.value)}
+                      >
+                        {l.label}
+                      </SegBtn>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <p className="text-xs text-zinc-600">翻譯目標</p>
+                  <div className="flex gap-2">
+                    {TARGET_LANGS[sourceLang].map((l) => (
+                      <SegBtn
+                        key={l.value}
+                        active={targetLang === l.value}
+                        onClick={() => setTargetLang(l.value)}
+                      >
+                        {l.label}
+                      </SegBtn>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {error && (
+              <p className="text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">
+                {error}
+              </p>
+            )}
+
+            <button
+              onClick={handleStart}
+              disabled={!videoFile}
+              className="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-800 disabled:text-zinc-600 font-medium transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              開始生成字幕
+            </button>
+          </>
+        )}
+
+        {/* ── IDLE — Merge mode ─────────────────────────────────── */}
+        {status === "idle" && mode === "merge" && (
+          <>
+            {/* Video */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`cursor-pointer rounded-xl border-2 border-dashed p-10 text-center transition-all select-none ${
+                dragOver
+                  ? "border-blue-400 bg-blue-500/10"
+                  : videoFile
+                    ? "border-emerald-500/60 bg-emerald-500/5"
+                    : "border-zinc-700 hover:border-zinc-500 hover:bg-zinc-900/60"
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="video/*"
+                className="hidden"
+                onChange={(e) => handleVideoFile(e.target.files[0])}
+              />
+              {videoFile ? (
+                <>
+                  <div className="text-2xl mb-2">🎬</div>
+                  <p className="font-medium text-emerald-400 truncate px-4 text-sm">
+                    {videoName}
+                  </p>
+                  <p className="text-xs text-zinc-500 mt-1">點擊重新選擇</p>
+                </>
+              ) : (
+                <>
+                  <div className="text-2xl mb-2">🎬</div>
+                  <p className="font-medium text-sm">選擇影片檔案</p>
+                  <p className="text-xs text-zinc-500 mt-1">
+                    MP4 · MOV · MKV · AVI · WebM
+                  </p>
+                </>
+              )}
+            </div>
+
+            {/* SRT */}
+            <div
+              onClick={() => srtInputRef.current?.click()}
+              className={`cursor-pointer rounded-xl border-2 border-dashed p-10 text-center transition-all select-none ${
+                srtFile
+                  ? "border-emerald-500/60 bg-emerald-500/5"
+                  : "border-zinc-700 hover:border-zinc-500 hover:bg-zinc-900/60"
+              }`}
+            >
+              <input
+                ref={srtInputRef}
+                type="file"
+                accept=".srt"
+                className="hidden"
+                onChange={(e) => handleSrtFile(e.target.files[0])}
+              />
+              {srtFile ? (
+                <>
+                  <div className="text-2xl mb-2">📄</div>
+                  <p className="font-medium text-emerald-400 truncate px-4 text-sm">
+                    {srtName}
+                  </p>
+                  <p className="text-xs text-zinc-500 mt-1">點擊重新選擇</p>
+                </>
+              ) : (
+                <>
+                  <div className="text-2xl mb-2">📄</div>
+                  <p className="font-medium text-sm">選擇 SRT 字幕檔</p>
+                  <p className="text-xs text-zinc-500 mt-1">僅支援 .srt 格式</p>
+                </>
+              )}
+            </div>
+
+            <button
+              onClick={handleMergeValidate}
+              disabled={!videoFile || !srtFile}
+              className="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-800 disabled:text-zinc-600 font-medium transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              驗證相容性
+            </button>
+          </>
+        )}
+
+        {/* ── UPLOADING ────────────────────────────────────────── */}
+        {status === "uploading" && (
+          <div className="text-center py-24 space-y-4">
+            <div className="text-4xl animate-bounce">
+              {mode === "merge" ? "🔍" : "📤"}
+            </div>
+            <p className="text-zinc-400">
+              {mode === "merge" ? "上傳中，驗證相容性..." : "上傳影片中..."}
+            </p>
+            <p className="text-xs text-zinc-600">{videoName}</p>
+          </div>
+        )}
+
+        {/* ── MERGE READY: show validation results ─────────────── */}
+        {status === "merge_ready" && mergeDetails && (
+          <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-6 space-y-5">
+            <div className="flex items-center gap-3">
+              <span className="text-2xl">✅</span>
+              <div>
+                <p className="font-semibold text-emerald-400">
+                  驗證通過，字幕與影片相符
+                </p>
+                <p className="text-xs text-zinc-500 mt-0.5">確認後開始燒錄</p>
+              </div>
+            </div>
+
+            <div className="bg-zinc-800 rounded-lg p-4 space-y-2.5">
+              <InfoRow
+                label="影片時長"
+                value={fmtSec(mergeDetails.video_duration)}
+              />
+              <InfoRow
+                label="字幕結束時間"
+                value={fmtSec(mergeDetails.srt_end)}
+              />
+              <InfoRow
+                label="字幕段落數"
+                value={`${mergeDetails.segment_count} 段`}
+              />
+              <InfoRow label="影片檔案" value={videoName} />
+              <InfoRow label="字幕檔案" value={srtName} />
+            </div>
+
+            <div className="flex gap-3">
+              <button
+                onClick={reset}
+                className="flex-1 py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-sm font-medium transition-colors cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleMergeConfirm}
+                className="flex-2 flex-grow py-3 rounded-xl bg-emerald-700 hover:bg-emerald-600 font-medium transition-colors cursor-pointer"
+              >
+                🔥 開始燒錄
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ── PROCESSING (generate mode) ───────────────────────── */}
+        {status === "processing" && (
+          <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-8 space-y-6">
+            <p className="text-xs text-zinc-600 text-center truncate">
+              {videoName}
+            </p>
+            <StepIndicator step={step} />
+            <div>
+              <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-blue-500 rounded-full transition-all duration-700"
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+              <div className="flex justify-between text-xs text-zinc-500 mt-2">
+                <span className="truncate pr-4">{message}</span>
+                <span className="shrink-0">{percent}%</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ── DONE / BURN_DONE — Generate mode SRT editor ─────── */}
+        {showEditor && (
+          <>
+            <div className="bg-zinc-900 rounded-xl border border-zinc-800 overflow-hidden">
+              <div className="flex border-b border-zinc-800">
+                {[
+                  { key: "translated", label: "譯文字幕" },
+                  { key: "src", label: "原文字幕" },
+                ].map((tab) => (
+                  <button
+                    key={tab.key}
+                    onClick={() => setActiveTab(tab.key)}
+                    className={`flex-1 py-3 text-sm font-medium transition-colors cursor-pointer ${
+                      activeTab === tab.key
+                        ? "text-white border-b-2 border-blue-500"
+                        : "text-zinc-500 hover:text-zinc-300"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                value={activeTab === "src" ? srcSrt : translatedSrt}
+                onChange={(e) =>
+                  activeTab === "src"
+                    ? setSrcSrt(e.target.value)
+                    : setTranslatedSrt(e.target.value)
+                }
+                className="w-full h-72 bg-transparent p-4 text-xs font-mono text-zinc-300 resize-none focus:outline-none"
+                spellCheck={false}
+              />
+              <div className="border-t border-zinc-800 px-4 py-3 flex justify-between items-center">
+                <span className="text-xs text-zinc-600 min-h-4">
+                  {savingMsg}
+                </span>
+                <button
+                  onClick={handleSave}
+                  className="text-xs px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition-colors cursor-pointer"
+                >
+                  儲存修改
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-5 space-y-3">
+              <p className="text-xs font-medium text-zinc-500 uppercase tracking-wider">
+                下載字幕
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  onClick={() => handleDownload("translated_srt")}
+                  className="py-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm transition-colors cursor-pointer"
+                >
+                  📄 譯文 SRT
+                </button>
+                <button
+                  onClick={() => handleDownload("src_srt")}
+                  className="py-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm transition-colors cursor-pointer"
+                >
+                  📄 原文 SRT
+                </button>
+              </div>
+              <button
+                onClick={() => handleDownload("notes")}
+                className="w-full py-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm transition-colors cursor-pointer"
+              >
+                📝 筆記 Markdown
+              </button>
+            </div>
+
+            {status === "done" && (
+              <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-5 space-y-4">
+                <p className="text-xs font-medium text-zinc-500 uppercase tracking-wider">
+                  燒錄字幕至影片
+                </p>
+                <div className="flex gap-2">
+                  <SegBtn
+                    active={burnType === "translated"}
+                    onClick={() => setBurnType("translated")}
+                  >
+                    燒譯文字幕
+                  </SegBtn>
+                  <SegBtn
+                    active={burnType === "src"}
+                    onClick={() => setBurnType("src")}
+                  >
+                    燒原文字幕
+                  </SegBtn>
+                </div>
+                <button
+                  onClick={handleBurn}
+                  className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-600 font-medium text-sm transition-colors cursor-pointer"
+                >
+                  🔥 開始燒錄
+                </button>
+              </div>
+            )}
+
+            {status === "burn_done" && (
+              <button
+                onClick={() => handleDownload("final_video")}
+                className="w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold transition-colors cursor-pointer"
+              >
+                ⬇️ 下載帶字幕影片
+              </button>
+            )}
+          </>
+        )}
+
+        {/* ── BURN_DONE — Merge mode (no editor) ──────────────── */}
+        {status === "burn_done" && mode === "merge" && (
+          <div className="space-y-4">
+            <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-6 text-center space-y-2">
+              <div className="text-3xl">🎉</div>
+              <p className="font-medium text-emerald-400">燒錄完成</p>
+              <p className="text-xs text-zinc-500">{videoName}</p>
+            </div>
+            <button
+              onClick={() => handleDownload("final_video")}
+              className="w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold transition-colors cursor-pointer"
+            >
+              ⬇️ 下載帶字幕影片
+            </button>
+          </div>
+        )}
+
+        {/* ── BURNING ──────────────────────────────────────────── */}
+        {status === "burning" && (
+          <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-14 text-center space-y-4">
+            <div className="text-4xl animate-pulse">🔥</div>
+            <p className="font-medium">燒錄字幕中</p>
+            <p className="text-sm text-zinc-500">
+              ffmpeg 處理中，時間依影片長度而定...
+            </p>
+          </div>
+        )}
+
+        {/* ── ERROR ────────────────────────────────────────────── */}
+        {status === "error" && (
+          <div className="space-y-4">
+            <div className="bg-red-950/50 border border-red-800/50 rounded-xl p-8 text-center space-y-3">
+              <div className="text-3xl">❌</div>
+              <p className="text-red-300 text-sm break-all">{error}</p>
+            </div>
+            <button
+              onClick={reset}
+              className="w-full py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 font-medium transition-colors cursor-pointer"
+            >
+              重新開始
+            </button>
+          </div>
+        )}
+      </main>
+
+      {/* ── ERROR MODAL (merge validation failed) ──────────────── */}
+      {mergeError && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-6">
+          <div className="bg-zinc-900 border border-red-800/60 rounded-2xl p-6 w-full max-w-sm space-y-5 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <span className="text-2xl mt-0.5">⚠️</span>
+              <div>
+                <h3 className="font-semibold text-red-400">
+                  驗證失敗，無法合併
+                </h3>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  請確認字幕檔是否對應此影片
+                </p>
+              </div>
+            </div>
+
+            <p className="text-sm text-zinc-300 whitespace-pre-line leading-relaxed">
+              {mergeError}
+            </p>
+
+            {mergeDetails &&
+              (mergeDetails.video_duration || mergeDetails.srt_end) && (
+                <div className="bg-zinc-800 rounded-lg p-4 space-y-2">
+                  {mergeDetails.video_duration != null && (
+                    <InfoRow
+                      label="影片時長"
+                      value={fmtSec(mergeDetails.video_duration)}
+                    />
+                  )}
+                  {mergeDetails.srt_end != null && (
+                    <InfoRow
+                      label="字幕結束時間"
+                      value={fmtSec(mergeDetails.srt_end)}
+                    />
+                  )}
+                  {mergeDetails.segment_count != null && (
+                    <InfoRow
+                      label="字幕段落數"
+                      value={`${mergeDetails.segment_count} 段`}
+                    />
+                  )}
+                </div>
+              )}
+
+            <button
+              onClick={() => {
+                setMergeError(null);
+                setMergeDetails(null);
+              }}
+              className="w-full py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 font-medium text-sm transition-colors cursor-pointer"
+            >
+              確認
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/assets/react.svg">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true" role="img" class="iconify iconify--logos" width="35.93" height="32" preserveAspectRatio="xMidYMid meet" viewBox="0 0 256 228"><path fill="#00D8FF" d="M210.483 73.824a171.49 171.49 0 0 0-8.24-2.597c.465-1.9.893-3.777 1.273-5.621c6.238-30.281 2.16-54.676-11.769-62.708c-13.355-7.7-35.196.329-57.254 19.526a171.23 171.23 0 0 0-6.375 5.848a155.866 155.866 0 0 0-4.241-3.917C100.759 3.829 77.587-4.822 63.673 3.233C50.33 10.957 46.379 33.89 51.995 62.588a170.974 170.974 0 0 0 1.892 8.48c-3.28.932-6.445 1.924-9.474 2.98C17.309 83.498 0 98.307 0 113.668c0 15.865 18.582 31.778 46.812 41.427a145.52 145.52 0 0 0 6.921 2.165a167.467 167.467 0 0 0-2.01 9.138c-5.354 28.2-1.173 50.591 12.134 58.266c13.744 7.926 36.812-.22 59.273-19.855a145.567 145.567 0 0 0 5.342-4.923a168.064 168.064 0 0 0 6.92 6.314c21.758 18.722 43.246 26.282 56.54 18.586c13.731-7.949 18.194-32.003 12.4-61.268a145.016 145.016 0 0 0-1.535-6.842c1.62-.48 3.21-.974 4.76-1.488c29.348-9.723 48.443-25.443 48.443-41.52c0-15.417-17.868-30.326-45.517-39.844Zm-6.365 70.984c-1.4.463-2.836.91-4.3 1.345c-3.24-10.257-7.612-21.163-12.963-32.432c5.106-11 9.31-21.767 12.459-31.957c2.619.758 5.16 1.557 7.61 2.4c23.69 8.156 38.14 20.213 38.14 29.504c0 9.896-15.606 22.743-40.946 31.14Zm-10.514 20.834c2.562 12.94 2.927 24.64 1.23 33.787c-1.524 8.219-4.59 13.698-8.382 15.893c-8.067 4.67-25.32-1.4-43.927-17.412a156.726 156.726 0 0 1-6.437-5.87c7.214-7.889 14.423-17.06 21.459-27.246c12.376-1.098 24.068-2.894 34.671-5.345a134.17 134.17 0 0 1 1.386 6.193ZM87.276 214.515c-7.882 2.783-14.16 2.863-17.955.675c-8.075-4.657-11.432-22.636-6.853-46.752a156.923 156.923 0 0 1 1.869-8.499c10.486 2.32 22.093 3.988 34.498 4.994c7.084 9.967 14.501 19.128 21.976 27.15a134.668 134.668 0 0 1-4.877 4.492c-9.933 8.682-19.886 14.842-28.658 17.94ZM50.35 144.747c-12.483-4.267-22.792-9.812-29.858-15.863c-6.35-5.437-9.555-10.836-9.555-15.216c0-9.322 13.897-21.212 37.076-29.293c2.813-.98 5.757-1.905 8.812-2.773c3.204 10.42 7.406 21.315 12.477 32.332c-5.137 11.18-9.399 22.249-12.634 32.792a134.718 134.718 0 0 1-6.318-1.979Zm12.378-84.26c-4.811-24.587-1.616-43.134 6.425-47.789c8.564-4.958 27.502 2.111 47.463 19.835a144.318 144.318 0 0 1 3.841 3.545c-7.438 7.987-14.787 17.08-21.808 26.988c-12.04 1.116-23.565 2.908-34.161 5.309a160.342 160.342 0 0 1-1.76-7.887Zm110.427 27.268a347.8 347.8 0 0 0-7.785-12.803c8.168 1.033 15.994 2.404 23.343 4.08c-2.206 7.072-4.956 14.465-8.193 22.045a381.151 381.151 0 0 0-7.365-13.322Zm-45.032-43.861c5.044 5.465 10.096 11.566 15.065 18.186a322.04 322.04 0 0 0-30.257-.006c4.974-6.559 10.069-12.652 15.192-18.18ZM82.802 87.83a323.167 323.167 0 0 0-7.227 13.238c-3.184-7.553-5.909-14.98-8.134-22.152c7.304-1.634 15.093-2.97 23.209-3.984a321.524 321.524 0 0 0-7.848 12.897Zm8.081 65.352c-8.385-.936-16.291-2.203-23.593-3.793c2.26-7.3 5.045-14.885 8.298-22.6a321.187 321.187 0 0 0 7.257 13.246c2.594 4.48 5.28 8.868 8.038 13.147Zm37.542 31.03c-5.184-5.592-10.354-11.779-15.403-18.433c4.902.192 9.899.29 14.978.29c5.218 0 10.376-.117 15.453-.343c-4.985 6.774-10.018 12.97-15.028 18.486Zm52.198-57.817c3.422 7.8 6.306 15.345 8.596 22.52c-7.422 1.694-15.436 3.058-23.88 4.071a382.417 382.417 0 0 0 7.859-13.026a347.403 347.403 0 0 0 7.425-13.565Zm-16.898 8.101a358.557 358.557 0 0 1-12.281 19.815a329.4 329.4 0 0 1-23.444.823c-7.967 0-15.716-.248-23.178-.732a310.202 310.202 0 0 1-12.513-19.846h.001a307.41 307.41 0 0 1-10.923-20.627a310.278 310.278 0 0 1 10.89-20.637l-.001.001a307.318 307.318 0 0 1 12.413-19.761c7.613-.576 15.42-.876 23.31-.876H128c7.926 0 15.743.303 23.354.883a329.357 329.357 0 0 1 12.335 19.695a358.489 358.489 0 0 1 11.036 20.54a329.472 329.472 0 0 1-11 20.722Zm22.56-122.124c8.572 4.944 11.906 24.881 6.52 51.026c-.344 1.668-.73 3.367-1.15 5.09c-10.622-2.452-22.155-4.275-34.23-5.408c-7.034-10.017-14.323-19.124-21.64-27.008a160.789 160.789 0 0 1 5.888-5.4c18.9-16.447 36.564-22.941 44.612-18.3ZM128 90.808c12.625 0 22.86 10.235 22.86 22.86s-10.235 22.86-22.86 22.86s-22.86-10.235-22.86-22.86s10.235-22.86 22.86-22.86Z"></path></svg>
+</file>
+
+<file path="frontend/src/assets/vite.svg">
+<svg xmlns="http://www.w3.org/2000/svg" width="77" height="47" fill="none" aria-labelledby="vite-logo-title" viewBox="0 0 77 47"><title id="vite-logo-title">Vite</title><style>.parenthesis{fill:#000}@media (prefers-color-scheme:dark){.parenthesis{fill:#fff}}</style><path fill="#9135ff" d="M40.151 45.71c-.663.844-2.02.374-2.02-.699V34.708a2.26 2.26 0 0 0-2.262-2.262H24.493c-.92 0-1.457-1.04-.92-1.788l7.479-10.471c1.07-1.498 0-3.578-1.842-3.578H15.443c-.92 0-1.456-1.04-.92-1.788l9.696-13.576c.213-.297.556-.474.92-.474h28.894c.92 0 1.456 1.04.92 1.788l-7.48 10.472c-1.07 1.497 0 3.578 1.842 3.578h11.376c.944 0 1.474 1.087.89 1.83L40.153 45.712z"/><mask id="a" width="48" height="47" x="14" y="0" maskUnits="userSpaceOnUse" style="mask-type:alpha"><path fill="#000" d="M40.047 45.71c-.663.843-2.02.374-2.02-.699V34.708a2.26 2.26 0 0 0-2.262-2.262H24.389c-.92 0-1.457-1.04-.92-1.788l7.479-10.472c1.07-1.497 0-3.578-1.842-3.578H15.34c-.92 0-1.456-1.04-.92-1.788l9.696-13.575c.213-.297.556-.474.92-.474H53.93c.92 0 1.456 1.04.92 1.788L47.37 13.03c-1.07 1.498 0 3.578 1.842 3.578h11.376c.944 0 1.474 1.088.89 1.831L40.049 45.712z"/></mask><g mask="url(#a)"><g filter="url(#b)"><ellipse cx="5.508" cy="14.704" fill="#eee6ff" rx="5.508" ry="14.704" transform="rotate(269.814 20.96 11.29)scale(-1 1)"/></g><g filter="url(#c)"><ellipse cx="10.399" cy="29.851" fill="#eee6ff" rx="10.399" ry="29.851" transform="rotate(89.814 -16.902 -8.275)scale(1 -1)"/></g><g filter="url(#d)"><ellipse cx="5.508" cy="30.487" fill="#8900ff" rx="5.508" ry="30.487" transform="rotate(89.814 -19.197 -7.127)scale(1 -1)"/></g><g filter="url(#e)"><ellipse cx="5.508" cy="30.599" fill="#8900ff" rx="5.508" ry="30.599" transform="rotate(89.814 -25.928 4.177)scale(1 -1)"/></g><g filter="url(#f)"><ellipse cx="5.508" cy="30.599" fill="#8900ff" rx="5.508" ry="30.599" transform="rotate(89.814 -25.738 5.52)scale(1 -1)"/></g><g filter="url(#g)"><ellipse cx="14.072" cy="22.078" fill="#eee6ff" rx="14.072" ry="22.078" transform="rotate(93.35 31.245 55.578)scale(-1 1)"/></g><g filter="url(#h)"><ellipse cx="3.47" cy="21.501" fill="#8900ff" rx="3.47" ry="21.501" transform="rotate(89.009 35.419 55.202)scale(-1 1)"/></g><g filter="url(#i)"><ellipse cx="3.47" cy="21.501" fill="#8900ff" rx="3.47" ry="21.501" transform="rotate(89.009 35.419 55.202)scale(-1 1)"/></g><g filter="url(#j)"><ellipse cx="14.592" cy="9.743" fill="#8900ff" rx="4.407" ry="29.108" transform="rotate(39.51 14.592 9.743)"/></g><g filter="url(#k)"><ellipse cx="61.728" cy="-5.321" fill="#8900ff" rx="4.407" ry="29.108" transform="rotate(37.892 61.728 -5.32)"/></g><g filter="url(#l)"><ellipse cx="55.618" cy="7.104" fill="#00c2ff" rx="5.971" ry="9.665" transform="rotate(37.892 55.618 7.104)"/></g><g filter="url(#m)"><ellipse cx="12.326" cy="39.103" fill="#8900ff" rx="4.407" ry="29.108" transform="rotate(37.892 12.326 39.103)"/></g><g filter="url(#n)"><ellipse cx="12.326" cy="39.103" fill="#8900ff" rx="4.407" ry="29.108" transform="rotate(37.892 12.326 39.103)"/></g><g filter="url(#o)"><ellipse cx="49.857" cy="30.678" fill="#8900ff" rx="4.407" ry="29.108" transform="rotate(37.892 49.857 30.678)"/></g><g filter="url(#p)"><ellipse cx="52.623" cy="33.171" fill="#00c2ff" rx="5.971" ry="15.297" transform="rotate(37.892 52.623 33.17)"/></g></g><path d="M6.919 0c-9.198 13.166-9.252 33.575 0 46.789h6.215c-9.25-13.214-9.196-33.623 0-46.789zm62.424 0h-6.215c9.198 13.166 9.252 33.575 0 46.789h6.215c9.25-13.214 9.196-33.623 0-46.789" class="parenthesis"/><defs><filter id="b" width="60.045" height="41.654" x="-5.564" y="16.92" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="7.659"/></filter><filter id="c" width="90.34" height="51.437" x="-40.407" y="-6.762" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="7.659"/></filter><filter id="d" width="79.355" height="29.4" x="-35.435" y="2.801" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="e" width="79.579" height="29.4" x="-30.84" y="20.8" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="f" width="79.579" height="29.4" x="-29.307" y="21.949" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="g" width="74.749" height="58.852" x="29.961" y="-17.13" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="7.659"/></filter><filter id="h" width="61.377" height="25.362" x="37.754" y="3.055" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="i" width="61.377" height="25.362" x="37.754" y="3.055" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="j" width="56.045" height="63.649" x="-13.43" y="-22.082" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="k" width="54.814" height="64.646" x="34.321" y="-37.644" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="l" width="33.541" height="35.313" x="38.847" y="-10.552" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="m" width="54.814" height="64.646" x="-15.081" y="6.78" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="n" width="54.814" height="64.646" x="-15.081" y="6.78" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="o" width="54.814" height="64.646" x="22.45" y="-1.645" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter><filter id="p" width="39.409" height="43.623" x="32.919" y="11.36" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_2002_17286" stdDeviation="4.596"/></filter></defs></svg>
+</file>
+
+<file path="frontend/src/index.css">
+@import "tailwindcss";
+</file>
+
+<file path="frontend/src/main.jsx">
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+import './index.css'
+import App from './App.jsx'
+
+createRoot(document.getElementById('root')).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)
+</file>
+
+<file path="frontend/vite.config.js">
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:3003',
+        changeOrigin: true,
+      },
+    },
+  },
+})
+</file>
+
+</files>

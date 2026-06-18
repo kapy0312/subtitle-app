@@ -1,0 +1,12 @@
+# Subtitle App — Backend Dependencies
+# Install: pip install -r requirements.txt --break-system-packages
+#
+# Already in your base env (no need to reinstall):
+#   whisperx==3.8.6
+#   torch 2.8.0+cu128
+#   opencc-python-reimplemented
+#   requests
+
+flask>=3.0.0
+flask-cors>=4.0.0
+werkzeug>=3.0.0
